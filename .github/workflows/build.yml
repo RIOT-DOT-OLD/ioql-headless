@@ -1,0 +1,19 @@
+name: Linux offline checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        run: |
+          make -j2
+          make test
+      - name: Check install layout
+        run: |
+          stage=$(mktemp -d)
+          make install DESTDIR="$stage"
+          test -x "$stage/usr/local/bin/ioql"
+          test ! -e "$stage/usr/local/bin/ioql-headless"
