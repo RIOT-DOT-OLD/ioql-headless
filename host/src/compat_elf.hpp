@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Static inspection only. Never dlopen an unapproved ELF file.
 #pragma once
+#include "file.hpp"
 #include <algorithm>
+#include <array>
+#include <string_view>
 #include <cstring>
 #include <cstdint>
 #include <elf.h>
 #include <fstream>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -19,13 +23,15 @@ inline constexpr std::uint64_t file_limit = 512ull * 1024 * 1024;
 inline constexpr std::uint64_t proof_limit = 64ull * 1024 * 1024;
 inline void check(bool ok,const char* msg){if(!ok)throw std::runtime_error(msg);}
 struct Elf {
-    std::ifstream file;
+    ioql::File file;
     std::uint64_t size=0, prefix=0, protected_end=0;
     Elf64_Ehdr eh{};
     std::vector<Elf64_Phdr> ph;
-    explicit Elf(const std::string& path):file(path,std::ios::binary){
-        struct stat st{};
-        check(stat(path.c_str(),&st)==0&&S_ISREG(st.st_mode)&&st.st_size>=0&&static_cast<std::uint64_t>(st.st_size)<=file_limit,"Not a bounded regular ELF file");
+    explicit Elf(const std::string& path):Elf(ioql::File::read_only(std::filesystem::canonical(path).string())){}
+    explicit Elf(int fd):Elf(ioql::File(fcntl(fd,F_DUPFD_CLOEXEC,3))){}
+    explicit Elf(ioql::File input):file(std::move(input)){
+        auto st=file.status();
+        check(static_cast<std::uint64_t>(st.st_size)<=file_limit,"Not a bounded regular ELF file");
         size=static_cast<std::uint64_t>(st.st_size);
         read(0,&eh,sizeof(eh));
         check(std::memcmp(eh.e_ident,ELFMAG,SELFMAG)==0&&eh.e_ident[EI_CLASS]==ELFCLASS64&&eh.e_ident[EI_DATA]==ELFDATA2LSB&&eh.e_ident[EI_VERSION]==EV_CURRENT&&eh.e_version==EV_CURRENT&&eh.e_type==ET_DYN&&eh.e_machine==EM_X86_64,"Not an x86-64 little-endian shared ELF object");
@@ -51,7 +57,7 @@ struct Elf {
     }
     bool span(std::uint64_t at,std::uint64_t n) const {return at<=size&&n<=size-at;}
     void read(std::uint64_t at,void* p,std::uint64_t n){
-        check(file.good()&&span(at,n),"ELF read outside file");file.seekg(static_cast<std::streamoff>(at));file.read(static_cast<char*>(p),static_cast<std::streamsize>(n));check(bool(file),"Incomplete ELF read");
+        check(span(at,n),"ELF read outside file");file.read_at(at,p,static_cast<std::size_t>(n));
     }
     std::vector<unsigned char> bytes(std::uint64_t at,std::uint64_t n){
         check(span(at,n)&&n<=file_limit,"ELF region too large");std::vector<unsigned char> b(static_cast<std::size_t>(n));if(n)read(at,b.data(),n);return b;
@@ -75,8 +81,31 @@ struct Elf {
         }
         std::sort(out.begin(),out.end());out.erase(std::unique(out.begin(),out.end()),out.end());return out;
     }
-    bool has_name(const std::vector<unsigned char>& data,const std::string& name){
-        std::string needle=name;needle.push_back('\0');return std::search(data.begin(),data.end(),needle.begin(),needle.end())!=data.end();
+    // Diagnostic only: scan the same protected prefix as the original report,
+    // including holes, without allocating a potentially 512 MiB image buffer.
+    // Retain enough overlap for a NUL-terminated name crossing a read boundary.
+    template<std::size_t N>
+    std::array<bool,N> names_present(const std::array<std::string_view,N>& names){
+        constexpr std::size_t chunk=65536,overlap=64;
+        std::array<char,chunk+overlap> buffer;
+        std::array<std::string,N> needles;
+        std::array<bool,N> found{};
+        for(std::size_t i=0;i<N;++i){
+            check(!names[i].empty()&&names[i].size()<overlap,"Interface diagnostic name too long");
+            needles[i]=names[i];needles[i].push_back('\0');
+        }
+        std::size_t carry=0;std::uint64_t offset=0;
+        while(offset<prefix){
+            const auto n=static_cast<std::size_t>(std::min<std::uint64_t>(chunk,prefix-offset));
+            read(offset,buffer.data()+carry,n);
+            const std::string_view view(buffer.data(),carry+n);
+            for(std::size_t i=0;i<N;++i)
+                if(!found[i]&&view.find(std::string_view(needles[i]))!=std::string_view::npos)found[i]=true;
+            carry=std::min(overlap,view.size());
+            std::memmove(buffer.data(),buffer.data()+view.size()-carry,carry);
+            offset+=n;
+        }
+        return found;
     }
 };
 inline int prefix_command(const std::string& path){Elf e(path);std::cout<<e.prefix<<' '<<e.size<<' '<<e.protected_end<<'\n';return 0;}
@@ -86,7 +115,11 @@ inline int report_command(const std::string& path,bool client){
     const auto exports=e.exports();
     const std::vector<std::string> names=client?std::vector<std::string>{"CreateInterface","Steam_CreateGlobalUser","Steam_CreateSteamPipe","Steam_ConnectToGlobalUser","Steam_ReleaseUser","Steam_BReleaseSteamPipe","Steam_LogOn","Steam_LogOff","Steam_BLoggedOn","Steam_BConnected","Steam_BGetCallback","Steam_FreeLastCallback"}:std::vector<std::string>{"CreateInterface","SteamService_StartThread","SteamService_GetIPCServer","SteamService_Shutdown"};
     for(const auto& n:names)std::cout<<"Export "<<n<<": "<<(std::binary_search(exports.begin(),exports.end(),n)?"present":"not found in dynamic symbol table")<<'\n';
-    if(client){auto image=e.bytes(0,e.prefix);for(const char* n:{"SteamClient017","SteamClient023","CLIENTENGINE_INTERFACE_VERSION005","SteamUser018","SteamFriends015","SteamMatchMaking009","SteamMatchMakingServers002","SteamNetworking005","STEAMUGC_INTERFACE_VERSION007","STEAMUSERSTATS_INTERFACE_VERSION011"})std::cout<<"Interface name "<<n<<": "<<(e.has_name(image,n)?"present":"not found")<<'\n';}
+    if(client){
+        constexpr std::array<std::string_view,10> names{{"SteamClient017","SteamClient023","CLIENTENGINE_INTERFACE_VERSION005","SteamUser018","SteamFriends015","SteamMatchMaking009","SteamMatchMakingServers002","SteamNetworking005","STEAMUGC_INTERFACE_VERSION007","STEAMUSERSTATS_INTERFACE_VERSION011"}};
+        const auto found=e.names_present(names);
+        for(std::size_t i=0;i<names.size();++i)std::cout<<"Interface name "<<names[i]<<": "<<(found[i]?"present":"not found")<<'\n';
+    }
     std::cout<<"Static inspection only.\n";return 0;
 }
 }

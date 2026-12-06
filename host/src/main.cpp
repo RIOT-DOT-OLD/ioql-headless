@@ -4,6 +4,8 @@
 #include "peer_result.hpp"
 #include "build_profiles.hpp"
 #include "compat_elf.hpp"
+#include "integrity.hpp"
+#include "inventory.hpp"
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -18,7 +20,8 @@
 #include <fstream>
 #include <iostream>
 #include <link.h>
-#include <regex>
+#include "account.hpp"
+#include "proxy.hpp"
 #include <set>
 #include <spawn.h>
 #include <stdexcept>
@@ -39,18 +42,21 @@ static void require(bool b,const char* msg){if(!b)throw std::runtime_error(msg);
 static const char* yes(bool b){return b?"PASS":"FAIL";}
 static std::string env(const char* k){auto p=getenv(k);return p?p:"";}
 static const ioql::Profile& profile(){auto p=ioql::find_profile(env("IOQL_BUILD_PROFILE"));require(p,"Unknown build profile; use run.sh");return *p;}
-static bool individual(std::uint64_t id){return (id>>56)==1 && ((id>>52)&15)==1 && ((id>>32)&0xfffff)==1 && (id&0xffffffffu)!=0;}
-static std::uint64_t parse_id(const std::string& v){std::uint64_t id=0;auto r=std::from_chars(v.data(),v.data()+v.size(),id);return r.ec==std::errc{}&&r.ptr==v.data()+v.size()&&individual(id)?id:0;}
-// Read cached account IDs from loginusers.vdf.
+// Construct once per process (including the independently exec'd peer).
+// Keep open descriptors through all library loads and post-load identity
+// checks. No digest supplied by the environment is an authority.
+static ioql::integrity::Pair verified_libraries(){
+    const auto root=fs::path(env("IOQL_STEAM_ROOT"));const auto home=fs::path(env("HOME"));
+    auto data=fs::path(env("XDG_DATA_HOME"));if(data.empty())data=home/".local/share";
+    require(root.is_absolute()&&home.is_absolute()&&home!="/"&&data.is_absolute(),"Steam root, HOME and XDG_DATA_HOME must be absolute");
+    const auto& p=profile();
+    return ioql::integrity::Pair(root,p.client_sha256,p.service_sha256,env("IOQL_MATCH_KIND")=="equivalent",data/"ioql-headless/compatibility-v1"/p.id);
+}
+using ioql::individual;
+using ioql::parse_id;
+// Read cached account IDs from a bounded, regular file only.
 static std::set<std::uint64_t> cached_ids(){
-    std::set<std::uint64_t> ids;
-    const fs::path file=fs::path(env("IOQL_STEAM_ROOT"))/"config/loginusers.vdf";
-    std::error_code ec;auto size=fs::file_size(file,ec);
-    if(!ec&&size<1024*1024){
-        std::ifstream f(file);std::string line;std::regex key(R"re(^\s*"([0-9]{17})"\s*\{?\s*$)re");std::smatch m;
-        while(std::getline(f,line))if(std::regex_match(line,m,key)){auto id=parse_id(m[1].str());if(id)ids.insert(id);}
-    }
-    return ids;
+    return ioql::cached_ids_from_file((fs::path(env("IOQL_STEAM_ROOT"))/"config/loginusers.vdf").string());
 }
 static std::uint64_t choose_id(){
     auto ids=cached_ids();
@@ -79,10 +85,11 @@ static bool other_client(){
 }
 struct Lock{
     int fd=-1;
-    Lock(){auto p=fs::path(env("HOME"))/".cache/ioql-native-host";fs::create_directories(p);struct stat s{};
+    Lock(){auto p=ioql::inventory::cache_dir();fs::create_directories(p);struct stat s{};
         require(lstat(p.c_str(),&s)==0&&S_ISDIR(s.st_mode)&&s.st_uid==getuid(),"Unsafe lock directory");require(chmod(p.c_str(),0700)==0,"Cannot secure lock directory");
-        fd=open((p/"lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);require(fd>=0,"Cannot open lock");
-        if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=getuid()||flock(fd,LOCK_EX|LOCK_NB)){close(fd);fd=-1;throw std::runtime_error("Another host is running or lock is unsafe");}
+        fd=open((p/"host.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);require(fd>=0,"Cannot open lock");
+        if(fstat(fd,&s)||!S_ISREG(s.st_mode)||s.st_uid!=getuid()||fchmod(fd,0600)!=0||flock(fd,LOCK_EX|LOCK_NB)){close(fd);fd=-1;throw std::runtime_error("Another host is running or lock is unsafe");}
+        try{ioql::inventory::record_pid(fd);}catch(...){close(fd);fd=-1;throw;}
     }
     ~Lock(){if(fd>=0)close(fd);}
 };
@@ -123,7 +130,8 @@ struct Api{
     bool(*logged)(int,int)=nullptr;bool(*connected)(int,int)=nullptr;
     bool(*get_callback)(int,Callback*,int*)=nullptr;void(*free_callback)(int)=nullptr;
     template<class T>T get(const char* name){auto v=dlsym(lib,name);if(!v)throw std::runtime_error(std::string("Missing export: ")+name);return reinterpret_cast<T>(v);}
-    Api(){auto path=(fs::path(env("IOQL_STEAM_ROOT"))/"steamrt64/steamclient.so").string();lib=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);if(!lib)throw std::runtime_error(dlerror());
+    explicit Api(const ioql::integrity::Pair& verified){verified.unchanged();lib=dlopen(verified.client.path.c_str(),RTLD_NOW|RTLD_LOCAL);if(!lib)throw std::runtime_error(dlerror());
+        verified.loaded(lib,verified.client);
         factory=get<decltype(factory)>("CreateInterface");Dl_info info{};require(dladdr(reinterpret_cast<void*>(factory),&info)!=0,"Cannot identify client module");base=info.dli_fbase;
         create_global=get<decltype(create_global)>("Steam_CreateGlobalUser");create_pipe=get<decltype(create_pipe)>("Steam_CreateSteamPipe");connect_global=get<decltype(connect_global)>("Steam_ConnectToGlobalUser");release_user=get<decltype(release_user)>("Steam_ReleaseUser");release_pipe=get<decltype(release_pipe)>("Steam_BReleaseSteamPipe");logon=get<decltype(logon)>("Steam_LogOn");logoff=get<decltype(logoff)>("Steam_LogOff");logged=get<decltype(logged)>("Steam_BLoggedOn");connected=get<decltype(connected)>("Steam_BConnected");get_callback=get<decltype(get_callback)>("Steam_BGetCallback");free_callback=get<decltype(free_callback)>("Steam_FreeLastCallback");
     }
@@ -141,15 +149,9 @@ static void check_proxy(Api& a,void* obj,unsigned slot,std::uintptr_t tag_rva,
     require(entry>=base,"Invalid method address");auto rva=entry-base;
     require(rva<=tag_rva&&tag_rva-rva<=384&&name_insn_rva>tag_rva&&name_insn_rva-tag_rva<64,"Private method entry does not match the reported proxy; no call made");
     require(executable_range(a.base,entry,static_cast<size_t>(name_insn_rva+7-rva)),"Reported method range is not executable");
-    const auto* t=reinterpret_cast<const unsigned char*>(base+tag_rva);
-    const auto* n=reinterpret_cast<const unsigned char*>(base+name_insn_rva);
-    std::uint32_t found=0;std::int32_t disp=0;
-    // Both selected stubs store their 32-bit method IDs via movl imm32, 0xc(%rsp).
-    require(t[0]==0xc7&&t[1]==0x44&&t[2]==0x24&&t[3]==0x0c,"Unexpected method-tag instruction");
-    std::memcpy(&found,t+4,4);require(found==tag,"Unexpected method identifier");
-    require(n[0]==0x4c&&n[1]==0x8d&&n[2]==0x05,"Unexpected method-name instruction");
-    std::memcpy(&disp,n+3,4);
-    require(static_cast<std::int64_t>(name_insn_rva+7)+disp==static_cast<std::int64_t>(name_rva),"Unexpected method-name reference");
+    require(ioql::proxy_matches(reinterpret_cast<const unsigned char*>(entry),
+        static_cast<size_t>(name_insn_rva+7-rva),rva,tag_rva,tag,name_insn_rva,name_rva),
+        "Unexpected proxy instruction, method identifier or name reference");
     // Check immediately adjacent entries do not start within this stub prefix.
     for(unsigned other: {slot-1,slot+1}){
         auto p=reinterpret_cast<std::uintptr_t>(a.method<void(*)()>(obj,other));
@@ -198,7 +200,7 @@ static bool licensed(Api& a,void* client,Context& c){auto apps=a.user_interface(
 static int peer(){
     // The real engine sets these variables before opening steamclient.so.
     setenv("SteamAppId","282440",1);setenv("SteamGameId","282440",1);
-    Api a;Context c(a,false);auto client=a.interface("SteamClient017");require(client,"SteamClient017 unavailable");
+    Api a(verified_libraries());Context c(a,false);auto client=a.interface("SteamClient017");require(client,"SteamClient017 unavailable");
     std::cout<<"Peer online: "<<yes(c.online())<<'\n';require(c.online(),"Peer is not authenticated");
     require(individual(identity(a,client,c)),"Peer identity invalid");
     auto utils=a.method<void*(*)(void*,int,const char*)>(client,9)(client,c.pipe,"SteamUtils007");require(utils,"SteamUtils007 unavailable");
@@ -215,26 +217,35 @@ static void check_peer(Api& a,Context& c){
     if(r.wait_error)std::cout<<"Peer waitpid: "<<std::strerror(r.wait_error)<<'\n';
     std::cout<<"Peer completion: "<<r.detail<<'\n';
     require(r.passed,"Independent IPC completion check failed");
+    // run() requires both EOF and a waitpid completion (or ECHILD from a
+    // library-owned reaper). The peer's second library mapping exists only
+    // during startup. Its local buffers/descriptors are gone before hold.
+    require(r.reaped||r.wait_error==ECHILD,"Peer still waitable after IPC check");
     require(c.online(),"Host disconnected during IPC check");
     std::cout<<"Authenticated game IPC (parent-confirmed): PASS\n";
 }
 static int service_loader(bool separate){
-    auto path=(fs::path(env("IOQL_STEAM_ROOT"))/"steamrt64/steamservice.so").string();
+    const auto verified=verified_libraries();
+    verified.unchanged();
+    const auto& path=verified.service.path;
     dlerror();
     void* module=separate?dlmopen(LM_ID_NEWLM,path.c_str(),RTLD_NOW|RTLD_LOCAL):dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL);
     const char* error=dlerror();
     std::cout<<(separate?"New loader namespace":"Base loader namespace")<<": "<<yes(module!=nullptr)<<'\n';
     if(!module){std::cerr<<"Loader error: "<<(error?error:"No error detail returned")<<'\n';return 1;}
+    verified.loaded(module,verified.service);
     dlerror();auto f=dlsym(module,"CreateInterface");error=dlerror();
     std::cout<<"Service factory export: "<<yes(f!=nullptr&&!error)<<'\n';
     return f&&!error?0:1;
 }
 // Keep the service module in the base loader namespace.
-static void* hold_service_module(){
-    const auto expected=fs::canonical(fs::path(env("IOQL_STEAM_ROOT"))/"steamrt64/steamservice.so");
+static void* hold_service_module(const ioql::integrity::Pair& verified){
+    verified.unchanged();
+    const auto& expected=verified.service.path;
     dlerror();
-    void* module=dlopen("steamservice.so",RTLD_NOW|RTLD_LOCAL);
+    void* module=dlopen(expected.c_str(),RTLD_NOW|RTLD_LOCAL);
     if(!module){const char* error=dlerror();throw std::runtime_error(std::string("Service dependency load failed: ")+(error?error:"no loader error detail"));}
+    verified.loaded(module,verified.service);
     link_map* map=nullptr;Lmid_t ns=-1;
     require(dlinfo(module,RTLD_DI_LINKMAP,&map)==0&&map&&map->l_name&&*map->l_name,"Cannot identify service module");
     require(fs::canonical(map->l_name)==expected,"Unexpected service module path");
@@ -272,8 +283,8 @@ struct ServiceSession {
         require(reinterpret_cast<std::uintptr_t>(info.dli_fbase)==base&&addr>=base&&addr-base==rva&&executable_range(info.dli_fbase,addr,1),"Unexpected service export layout; no service startup attempted");
         return reinterpret_cast<T>(entry);
     }
-    void start(){
-        module=hold_service_module();
+    void start(const ioql::integrity::Pair& verified){
+        module=hold_service_module(verified);
         auto start_fn=checked<Start>("SteamService_StartThread",profile().service_start);
         auto get_server=checked<GetServer>("SteamService_GetIPCServer",profile().service_get);
         shutdown=checked<Shutdown>("SteamService_Shutdown",profile().service_shutdown);
@@ -299,6 +310,10 @@ struct ServiceSession {
     }
 };
 int main(int argc,char** argv){
+    if(argc==6&&std::string_view(argv[1])=="--inventory"){
+        try{auto p=ioql::find_profile(argv[4]);return ioql::inventory::report(argv[2],argv[3],p!=nullptr,p?p->libvideo_sha256:nullptr,std::string_view(argv[5])=="--compat-report");}
+        catch(const std::exception& e){std::cerr<<"Inventory: "<<e.what()<<'\n';return 3;}
+    }
     if(argc==3&&std::string_view(argv[1])=="--compat-prefix"){
         try{return ioql::compat::prefix_command(argv[2]);}catch(const std::exception& e){std::cerr<<"ELF inspection: "<<e.what()<<'\n';return 3;}
     }
@@ -337,16 +352,23 @@ int main(int argc,char** argv){
             // Read the saved account selection.
             std::string selected;require(bool(std::getline(std::cin,selected)),"Missing account selection");
             name=ask_account(false);const auto ids=cached_ids();
-            if(selected.empty()){require(ids.size()==1,"Select a cached SteamID64 in settings (no unique cached account)");id=*ids.begin();}
+            if(selected.empty()){require(ids.size()==1,"Set SteamID64 (blank = auto) in ioql --settings; no unique cached account");id=*ids.begin();}
             else{id=parse_id(selected);require(id&&ids.count(id),"SteamID64 is not a locally cached account");}
         }else{id=choose_id();name=ask_account();}
         require(!other_client(),"Another Steam client appeared");
         unsetenv("SteamAppId");unsetenv("SteamGameId");
         ServiceSession service;
-        if(mode=="--service-resident") (void)hold_service_module();
         const bool service_mode=mode=="--service-start"||mode=="--service-hold"||managed;
-        if(service_mode) service.start();
-        Api a;auto client=a.interface("SteamClient017");require(client,"SteamClient017 unavailable");Context c(a,true);std::cout<<"Global user/pipe: PASS\n";
+        // The checked descriptors are needed only until the final load and
+        // mapping-identity checks. They do not pin or protect writable bytes
+        // after verification. The loaded module handles remain resident.
+        Api a=[&]{
+            const auto verified=verified_libraries();
+            if(mode=="--service-resident") (void)hold_service_module(verified);
+            if(service_mode)service.start(verified);
+            return Api(verified);
+        }();
+        auto client=a.interface("SteamClient017");require(client,"SteamClient017 unavailable");Context c(a,true);std::cout<<"Global user/pipe: PASS\n";
         if(!c.online()){
             CachedLogin cached(a,c.user,c.pipe);
             bool available=cached.has(name);std::cout<<"Valve reports saved sign-in available: "<<yes(available)<<'\n';
@@ -368,7 +390,12 @@ int main(int argc,char** argv){
                 close(ready_fd);require(n==1,"Launcher readiness channel closed");
                 std::cout<<"Session active.\n";
             }else std::cout<<"Session active. Press Ctrl+C to stop.\n";
-            while(!stopped){a.pump(c.pipe);if(!c.online())throw std::runtime_error("Valve session disconnected");std::this_thread::sleep_for(milliseconds(250));}
+            // Leave allocator and page-cache reclamation to glibc/Linux. No
+            // malloc_trim, mapping scans or page advice overlap gameplay.
+            while(!stopped){
+                a.pump(c.pipe);if(!c.online())throw std::runtime_error("Valve session disconnected");
+                std::this_thread::sleep_for(milliseconds(250));
+            }
         }
         require(c.close(),"Host logoff or pipe release failed");
         if(service_mode){

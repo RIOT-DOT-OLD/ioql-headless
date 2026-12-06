@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parents[1]
+version=(root/'VERSION').read_text().strip()
+assert subprocess.check_output([root/'ioql-headless','--version'],text=True).strip()=='IOQL '+version
+assert subprocess.check_output([root/'ioql-headless','--help'],text=True).splitlines()[0]=='IOQL '+version
 profile, client, service = subprocess.check_output([root/'host/ioql-native-host', '--list-builds'], text=True).splitlines()[0].split()
 with tempfile.TemporaryDirectory(prefix='ioql-install-') as tmp:
     p = Path(tmp)
@@ -26,7 +29,7 @@ with tempfile.TemporaryDirectory(prefix='ioql-install-') as tmp:
     steam=home/'.steam/root/steamrt64';steam.mkdir(parents=True)
     for name in ['steamclient.so','steamservice.so','libvideo.so']:(steam/name).touch()
     tools=p/'tools';tools.mkdir()
-    sha=tools/'sha256sum';sha.write_text('#!/bin/sh\ncase "$2" in *steamclient.so) echo "${TEST_CLIENT}  $2";; *) echo "${TEST_SERVICE}  $2";; esac\n');sha.chmod(0o700)
+    sha=tools/'sha256sum';sha.write_text('#!/bin/sh\nshift\nfor file in "$@"; do case "$file" in *steamclient.so) echo "${TEST_CLIENT}  $file";; *) echo "${TEST_SERVICE}  $file";; esac; done\n');sha.chmod(0o700)
     ldd=tools/'ldd';ldd.write_text('#!/bin/sh\nexit 0\n');ldd.chmod(0o700)
     env={k:v for k,v in os.environ.items() if not k.startswith('IOQL_')}
     env.update(HOME=str(home),XDG_CONFIG_HOME=str(home/'config'),XDG_DATA_HOME=str(home/'data'),XDG_CACHE_HOME=str(home/'cache'),PATH=str(tools)+':'+os.environ['PATH'],TEST_CLIENT=client,TEST_SERVICE=service)

@@ -13,8 +13,7 @@ with tempfile.TemporaryDirectory(prefix='ioql-clean-install-') as tmp:
     for directory in (home, prefix/'bin', prefix/'libexec/ioql-native-host'):
         directory.mkdir(parents=True)
     removed = [home/'.config/ioql-headless', home/'.cache/ioql-headless',
-               home/'.cache/ioql-native-host', home/'.local/share/ioql-headless',
-               home/'misc/ioql-host/runtime']
+               home/'.cache/ioql-native-host', home/'.local/share/ioql-headless']
     preserved = [home/'.steam/root', home/'Games/ioquakelive', home/'misc/ioql-host/src']
     for directory in removed+preserved:
         directory.mkdir(parents=True)
@@ -43,7 +42,7 @@ with tempfile.TemporaryDirectory(prefix='ioql-clean-install-') as tmp:
     assert not (prefix/'bin/ioql-headless').exists() and not (prefix/'bin/ioql-session').exists()
     assert not (prefix/'bin/ioql').is_symlink()
     assert (prefix/'bin/unrelated').read_text()=='keep'
-    assert subprocess.check_output([prefix/'bin/ioql','--version'],env=env,preexec_fn=drop,text=True).strip()=='IOQL 0.1'
+    assert subprocess.check_output([prefix/'bin/ioql','--version'],env=env,preexec_fn=drop,text=True).strip()=='IOQL '+(root/'VERSION').read_text().strip()
     print('Upgrade removes obsolete executables and retains user state: PASS')
     install('--clean')
     assert not any(p.exists() for p in removed)

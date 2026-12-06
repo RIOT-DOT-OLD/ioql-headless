@@ -17,3 +17,12 @@ __pycache__/
 /release/
 *.tar.gz
 *SHA256SUMS
+/host/helpers-test
+/host/integrity-test
+/host/memory-test
+/.asan-build
+/fuzz-failure.elf
+
+/session-signals-test
+
+/host/peer-test-no-pidfd

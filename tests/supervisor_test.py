@@ -28,6 +28,7 @@ def stop(*args):
     log('host-stop'); sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 if sys.argv[1]=='--prepare': sys.exit(0)
+if sys.argv[1]=='--check': print('Mock read-only check');sys.exit(0)
 assert sys.argv[1]=='--managed'
 fd=int(sys.argv[2]); account_id=sys.stdin.readline().rstrip('\\n'); name=sys.stdin.readline().rstrip('\\n')
 log('host-start', name=name, account_id=account_id, cpu=sorted(os.sched_getaffinity(0)), nice=os.getpriority(os.PRIO_PROCESS,0), steam_root=os.environ['IOQL_STEAM_ROOT'], runtime=os.environ['IOQL_RUNTIME_DIR'], conty=os.environ['IOQL_CONTY_SCRIPT'])
@@ -183,3 +184,166 @@ with tempfile.TemporaryDirectory(prefix='ioql-minimal-test-') as tmp:
     assert p.wait(timeout=8)==5;os.close(fd)
     assert not trace.exists() and 'account "mock-user"' in config.read_text()
     print('First-run preparation failure blocks game and preserves editable setup: PASS',flush=True)
+
+    config,cache,trace,env=fixture(tmp/'account-id')
+    p,fd=tui_start(env,['--settings'])
+    edit_value(fd,b'jjjjjjj',b'76561198000000000');send(fd,b's');finish(p,fd)
+    assert 'account_id "76561198000000000"' in config.read_text()
+    p,fd=tui_start(env,['--settings'])
+    edit_value(fd,b'jjjjjjj',b'765611980000000000');send(fd,b's');finish(p,fd)
+    assert 'account_id "76561198000000000"' in config.read_text()
+    headless(env);assert events(trace)[0]['account_id']=='76561198000000000'
+    p,fd=tui_start(env,['--settings']);edit_value(fd,b'k',b'mock-user');send(fd,b's');finish(p,fd)
+    assert 'account_id "76561198000000000"' in config.read_text()
+    p,fd=tui_start(env,['--settings']);edit_value(fd,b'k',b'other-user');send(fd,b's');finish(p,fd)
+    assert 'account_id ""' in config.read_text()
+    p,fd=tui_start(env,['--settings']);edit_value(fd,b'jjjjjjjj',b'opengl');send(fd,b's');finish(p,fd)
+    assert 'renderer "opengl"' in config.read_text()
+    print('SteamID64 validation, persistence, name-change clearing and renderer selection: PASS',flush=True)
+
+    for i,bad in enumerate(('game_nice "20"\n','account "unterminated','account','account "a" extra','account_id "12345678901234567"\n')):
+        config,cache,trace,env=fixture(tmp/f'bad-config-{i}')
+        config.write_text(bad)
+        for mode in ('--check','--prepare','--launch'):
+            r=subprocess.run([BIN,mode],env=env,capture_output=True,timeout=5)
+            assert r.returncode!=0 and not trace.exists(),(mode,r.stdout,r.stderr)
+        master,slave=pty.openpty();fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',28,100,0,0))
+        p=subprocess.Popen([BIN,'--settings'],stdin=slave,stdout=slave,stderr=slave,env=env,start_new_session=True);os.close(slave)
+        screen=read_until(master,b'Up/Down select   Enter edit');assert b'Config invalid; defaults loaded:' in screen
+        edit_value(master,b'k',b'repaired-user');send(master,b's');finish(p,master)
+        assert 'account "repaired-user"' in config.read_text() and not trace.exists()
+    print('Malformed/invalid configs fail normal launch but can be repaired via settings: PASS',flush=True)
+
+    # A child ignoring SIGTERM must still die when its leader exits on TERM.
+    # Keep the launcher alive until escalation; inspect process identity/state
+    # rather than requiring PID 1 in a container to promptly reap orphans.
+    config,cache,trace,env=fixture(tmp/'group-shutdown')
+    exe=tmp/'group-shutdown'/'game'/'ioquakelive-vulkan.x86_64'
+    executable(exe,'''#!/usr/bin/env python3
+import json,os,signal,time
+from pathlib import Path
+r,w=os.pipe()
+pid=os.fork()
+if pid==0:
+    os.close(r);signal.signal(signal.SIGTERM,signal.SIG_IGN)
+    os.write(w,b'R');os.close(w)
+    while True: time.sleep(1)
+os.close(w);assert os.read(r,1)==b'R';os.close(r)
+with Path(os.environ['TEST_TRACE']).open('a') as f: f.write(json.dumps(dict(event='grandchild',pid=pid))+'\\n')
+while True: signal.pause()
+''')
+    p=subprocess.Popen([BIN],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+    try:
+        end=time.monotonic()+10
+        while time.monotonic()<end and not any(e['event']=='grandchild' for e in events(trace)):time.sleep(.05)
+        child=next(e['pid'] for e in events(trace) if e['event']=='grandchild')
+        # Settings and --check remain accessible; a second session is refused.
+        second=subprocess.run([BIN],env=env,stdin=subprocess.DEVNULL,capture_output=True,timeout=5)
+        assert second.returncode!=0 and b'already running' in second.stderr
+        check=subprocess.run([BIN,'--check'],env=env,capture_output=True,text=True,timeout=5)
+        assert check.returncode==0 and 'Mock read-only check' in check.stdout
+        q,fd=tui_start(env,['--settings']);send(fd,b'\x1b');finish(q,fd)
+        p.send_signal(signal.SIGINT);assert p.wait(timeout=15)!=0
+        end=time.monotonic()+3
+        while time.monotonic()<end:
+            stat=Path(f'/proc/{child}/stat')
+            if not stat.exists():break
+            try: state=stat.read_text().rsplit(')',1)[1].split()[0]
+            except FileNotFoundError:break
+            if state in ('Z','X'):break
+            time.sleep(.05)
+        else:raise AssertionError('grandchild survived group shutdown')
+        assert any(e['event']=='host-stop' for e in events(trace))
+    finally:
+        if p.poll() is None:p.kill();p.wait()
+    print('Ctrl+C, second-session refusal and TERM-resistant grandchild escalation: PASS',flush=True)
+
+    config,cache,trace,env=fixture(tmp/'backend-exit')
+    runner=Path(env['IOQL_HOST_RUNNER'])
+    runner.write_text(runner.read_text().replace('while True: signal.pause()', "while not Path(os.environ['TEST_TRACE']+'.exit').exists(): time.sleep(.01)\nsys.exit(7)"))
+    game=tmp/'backend-exit'/'game'/'ioquakelive-vulkan.x86_64'
+    executable(game,'''#!/usr/bin/env python3
+import os,signal,time
+from pathlib import Path
+Path(os.environ['TEST_TRACE']+'.game').write_text(str(os.getpid()))
+while not Path(os.environ['TEST_TRACE']+'.quit').exists():time.sleep(.01)
+''')
+    p=subprocess.Popen([BIN],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+    try:
+        game_marker=Path(str(trace)+'.game');deadline=time.monotonic()+8
+        while not game_marker.exists() and time.monotonic()<deadline:time.sleep(.01)
+        assert game_marker.exists()
+        game_pid=int(game_marker.read_text());Path(str(trace)+'.exit').touch()
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            if 'backend exited while the game was running' in (cache/'launcher.log').read_text():break
+            time.sleep(.01)
+        else:raise AssertionError('host exit not observed')
+        assert p.poll() is None and Path(f'/proc/{game_pid}').exists()
+        Path(str(trace)+'.quit').touch();assert p.wait(timeout=10)!=0
+    finally:
+        Path(str(trace)+'.quit').touch();Path(str(trace)+'.exit').touch()
+        if p.poll() is None:p.send_signal(signal.SIGTERM);p.wait(timeout=15)
+    print('Backend failure during gameplay is observed without killing the game: PASS',flush=True)
+
+    config,cache,trace,env=fixture(tmp/'cancel-ready')
+    runner=Path(env['IOQL_HOST_RUNNER'])
+    runner.write_text(runner.read_text().replace("log('ready'); os.write(fd,b'R'); os.close(fd)", "while True: signal.pause()"))
+    p=subprocess.Popen([BIN],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+    try:
+        deadline=time.monotonic()+8
+        while not events(trace) and time.monotonic()<deadline:time.sleep(.01)
+        assert events(trace) and events(trace)[0]['event']=='host-start'
+        start=time.monotonic();p.send_signal(signal.SIGTERM);assert p.wait(timeout=5)!=0
+        assert time.monotonic()-start<5
+        assert [x['event'] for x in events(trace)]==['host-start','host-stop']
+    finally:
+        if p.poll() is None:p.send_signal(signal.SIGTERM);p.wait(timeout=15)
+    print('Cancellation interrupts pending readiness without launching the game: PASS',flush=True)
+
+    # A failed runner can leave the write end inherited by a descendant.
+    # Its leader's exit must wake the supervisor without waiting 105 seconds.
+    config,cache,trace,env=fixture(tmp/'ready-writer-leak')
+    runner=Path(env['IOQL_HOST_RUNNER'])
+    runner.write_text(runner.read_text().replace("log('ready'); os.write(fd,b'R'); os.close(fd)\nwhile True: signal.pause()", """r,w=os.pipe()
+pid=os.fork()
+if pid==0:
+    signal.signal(signal.SIGTERM,signal.SIG_DFL)
+    os.close(r);os.write(w,b'R');os.close(w)
+    while True: signal.pause()
+os.close(w);assert os.read(r,1)==b'R';os.close(r)
+log('writer-leak', pid=pid)
+sys.exit(7)"""))
+    start=time.monotonic()
+    p=subprocess.Popen([BIN],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+    try:
+        assert p.wait(timeout=6)!=0
+        assert time.monotonic()-start<6
+        e=events(trace);assert [x['event'] for x in e]==['host-start','writer-leak'],e
+        leaked=e[1]['pid'];deadline=time.monotonic()+3
+        while time.monotonic()<deadline:
+            try: state=Path(f'/proc/{leaked}/stat').read_text().rsplit(')',1)[1].split()[0]
+            except FileNotFoundError:break
+            if state in ('Z','X'):break
+            time.sleep(.02)
+        else:raise AssertionError('failed runner left a live readiness writer')
+    finally:
+        if p.poll() is None:p.send_signal(signal.SIGTERM);p.wait(timeout=15)
+    print('Runner exit with inherited readiness writer fails promptly and cleans group: PASS',flush=True)
+
+    # A malformed readiness record is never a launch authorization.
+    config,cache,trace,env=fixture(tmp/'invalid-ready')
+    runner=Path(env['IOQL_HOST_RUNNER'])
+    runner.write_text(runner.read_text().replace("os.write(fd,b'R')", "os.write(fd,b'X')"))
+    headless(env,expected=1)
+    assert not any(e['event']=='game' for e in events(trace))
+    print('Invalid readiness record rejected without launching game: PASS',flush=True)
+
+    # Bare command, no optimization options and no configured scheduling.
+    config,cache,trace,env=fixture(tmp/'plain-defaults')
+    config.write_text(f'game "{tmp / "plain-defaults" / "game"}"\naccount "mock-user"\n')
+    headless(env)
+    e=events(trace);assert e[0]['cpu']==CPUS and e[2]['cpu']==CPUS,e
+    assert e[0]['nice']==0 and e[2]['nice']==0,e
+    assert [x['event'] for x in e]==['host-start','ready','game','host-stop']
+    print('Plain command preserves inherited CPU affinity and default niceness for both children: PASS',flush=True)

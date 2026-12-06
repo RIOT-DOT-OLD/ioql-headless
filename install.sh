@@ -4,7 +4,7 @@ here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 prefix=${PREFIX:-/usr/local}
 root=${DESTDIR-}$prefix
 case "$prefix" in /*) ;; *) echo 'PREFIX must be absolute.' >&2; exit 1;; esac
-case "${1-}" in ''|--clean|--files-only) ;; *) echo 'Usage: ./install.sh [--clean]' >&2; exit 2;; esac
+case "${1-}" in ''|--clean|--files-only) ;; *) echo 'Usage: ./install.sh [--clean|--files-only (internal)]' >&2; exit 2;; esac
 [ "$#" -le 1 ] || exit 2
 mode=${1-}
 
@@ -28,7 +28,7 @@ install_files() {
         "$root/libexec/ioql-native-host/ioql-native-host" "$root/libexec/ioql-native-host/run.sh"
     install -m 755 "$launcher" "$root/bin/ioql"
     install -m 755 "$host" "$runner" "$root/libexec/ioql-native-host/"
-    echo 'IOQL 0.1 installed.'
+    printf 'IOQL %s installed.\n' "$(cat "$here/VERSION")"
 }
 
 if [ "$mode" = --files-only ] || [ -n "${DESTDIR-}" ]; then
@@ -69,7 +69,7 @@ fi
 if [ "$mode" = --clean ]; then
     rm -rf -- "$config/ioql-headless" "$cache/ioql-headless" \
         "$cache/ioql-native-host" "$HOME/.cache/ioql-native-host" \
-        "$data/ioql-headless" "$HOME/misc/ioql-host/runtime"
+        "$data/ioql-headless" "$HOME/.cache/ioql-headless"
     echo 'Previous IOQL settings, cache and runtime removed.'
 fi
 echo 'Run ioql to start.'

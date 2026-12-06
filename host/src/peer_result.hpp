@@ -67,7 +67,17 @@ Result run(const char* mode,std::chrono::milliseconds timeout,Pump pump,Stop sto
             result.passed=true;result.detail=result.reaped?"Completion record and zero exit status":"Post-cleanup completion record received; exit status unavailable (ECHILD)";return result;
         }
         if(invalid){result.detail="Invalid completion record";break;}
-        pump();std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        pump();
+        // The 50 ms maximum callback interval is unchanged. Completion pipe
+        // activity (or a waitable pidfd) can end the startup wait sooner.
+        // Ignore EOF/reaped descriptors to avoid polling permanent HUP events.
+        pollfd events[]={{eof?-1:input.value,POLLIN,0},
+                         {finished?-1:pidfd.value,POLLIN,0}};
+        const auto remaining=until-std::chrono::steady_clock::now();
+        if(remaining<=std::chrono::steady_clock::duration::zero())continue;
+        const auto ms=std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+        const int timeout_ms=static_cast<int>(ms<50?ms:50);
+        if(poll(events,2,timeout_ms)<0&&errno!=EINTR){result.detail="Peer completion poll failed";break;}
     }
     if(result.detail.empty())result.detail=stopped()?"Peer test cancelled":"Peer completion deadline expired";
     // Do not kill a numeric PID: Valve may have reaped it already.

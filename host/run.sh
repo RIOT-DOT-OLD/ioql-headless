@@ -1,26 +1,35 @@
 #!/bin/sh
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "${HOME-}" in /*) [ "$HOME" != / ] || exit 1;; *) echo 'HOME must be absolute.' >&2; exit 1;; esac
+for path in "${XDG_DATA_HOME:-$HOME/.local/share}" "${XDG_CACHE_HOME:-$HOME/.cache}"; do
+    case "$path" in /*) ;; *) echo 'XDG directories must be absolute.' >&2; exit 1;; esac
+done
 root=${IOQL_STEAM_ROOT:-"$HOME/.steam/root"}
 runtime=${IOQL_RUNTIME_DIR-}
 if [ -z "$runtime" ]; then
-    for path in "${XDG_DATA_HOME:-$HOME/.local/share}/ioql-headless/runtime" "$HOME/misc/ioql-host/runtime"; do
-        if [ -d "$path" ]; then runtime=$path; break; fi
-    done
+    path="${XDG_DATA_HOME:-$HOME/.local/share}/ioql-headless/runtime"
+    if [ -d "$path" ]; then runtime=$path; fi
 fi
 mode=${1:---once}
 case "$mode" in --once|--hold|--service-check|--service-resident|--service-start|--service-hold|--managed|--check|--prepare|--compat-report) ;; *) echo 'Usage: ./run.sh [--once|--hold|--service-check|--service-resident|--service-start|--service-hold|--check|--prepare|--compat-report]' >&2; exit 2;; esac
 if [ "$mode" = --managed ]; then
     [ "$#" -eq 2 ] || exit 2
     ready_fd=$2
+    case "$ready_fd" in ""|*[!0-9]*) exit 2;; esac
 else
     [ "$#" -le 1 ] || exit 2
 fi
 [ -x "$here/ioql-native-host" ] || { echo 'Run make first.' >&2; exit 1; }
+case "$root" in /*) ;; *) echo 'Steam root must be absolute.' >&2; exit 1;; esac
+case "$runtime" in ''|/*) ;; *) echo 'Runtime directory must be absolute.' >&2; exit 1;; esac
 root=$(CDPATH= cd -- "$root" && pwd -P) || { echo 'Steam root not found.' >&2; exit 1; }
 if [ -n "$runtime" ]; then
     runtime=$(CDPATH= cd -- "$runtime" && pwd -P) || { echo 'Configured private runtime not found.' >&2; exit 1; }
 fi
+case "$root:$runtime" in *'
+'*) echo 'Newline in library path.' >&2; exit 1;; esac
+case "$root$runtime" in *:*) echo 'Colon in library path.' >&2; exit 1;; esac
 unset LD_PRELOAD LD_AUDIT SteamAppId SteamGameId
 offline_host() ( unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT; exec "$here/ioql-native-host" "$@" )
 # The original known full-file hashes remain the only trust anchors. A local
@@ -30,8 +39,24 @@ proof_root="${XDG_DATA_HOME:-$HOME/.local/share}/ioql-headless/compatibility-v1"
 case "$proof_root" in /*) ;; *) echo 'XDG_DATA_HOME must be absolute.' >&2; exit 1;; esac
 client_file="$root/steamrt64/steamclient.so"
 service_file="$root/steamrt64/steamservice.so"
-client=$(sha256sum -- "$client_file"); client=${client%% *}
-service=$(sha256sum -- "$service_file"); service=${service%% *}
+for file in "$client_file" "$service_file"; do
+    [ -f "$file" ] || { echo "Missing Steam library: $file. Repair Steam, then run ioql --prepare." >&2; exit 1; }
+done
+# Hash each library in both passes, but invoke the utility once per pass.
+# Constant relative names avoid GNU sha256sum's escaped-path output when the
+# Steam root contains a backslash. Reject incomplete or malformed results.
+hash_pair() (
+    cd -- "$root/steamrt64" && exec sha256sum -- steamclient.so steamservice.so
+)
+pair=$(hash_pair) || { echo 'Cannot hash Steam libraries.' >&2; exit 3; }
+client=${pair%% *}
+second=${pair#*'
+'}
+service=${second%% *}
+case "$client$service" in *[!0123456789abcdef]*) echo 'Malformed Steam library digest.' >&2; exit 3;; esac
+[ "${#client}" -eq 64 ] && [ "${#service}" -eq 64 ] &&
+    [ "$pair" = "$client  steamclient.so
+$service  steamservice.so" ] || { echo 'Incomplete or malformed Steam library digest.' >&2; exit 3; }
 # A proof directory stores ONLY the trailing original file bytes outside all
 # ELF program segments and mapped pages, plus the original prefix length.
 # Reconstruct the original full-file hash from the candidate's prefix and
@@ -100,15 +125,18 @@ else
 fi
 if [ "$mode" = --compat-report ]; then
     printf '%s\n' 'IOQL compatibility report v1 (static inspection only)' 'Platform: Linux x86-64' "Client SHA256: $client" "Service SHA256: $service" "Profile: ${profile:-unsupported}" "Match: ${match_kind:-none}"
+    offline_host --inventory "$root" "$runtime" "$profile" "$mode" || exit 3
     offline_host --compat-inspect "$client_file" client || exit 3
     offline_host --compat-inspect "$service_file" service || exit 3
     exit 0
 fi
+if [ "$mode" = --check ]; then offline_host --inventory "$root" "$runtime" "$profile" "$mode" || exit 3; fi
 if [ -z "$profile" ]; then
     printf '%s\n' 'Unsupported Steam library build. Install an IOQL release supporting these hashes.' "Client SHA256: $client" "Service SHA256: $service" 'Run ioql --compat-report for build details.' >&2
     exit 3
 fi
-export IOQL_STEAM_ROOT="$root" IOQL_BUILD_PROFILE="$profile"
+export IOQL_STEAM_ROOT="$root" IOQL_BUILD_PROFILE="$profile" IOQL_MATCH_KIND="$match_kind"
+export IOQL_RUNTIME_DIR="$runtime"
 if [ "$match_kind" = equivalent ]; then
     printf '%s\n' 'Compatibility: equivalent ELF image.'
 fi
@@ -119,24 +147,61 @@ export LD_LIBRARY_PATH="${runtime:+$runtime:}$root/steamrt64"
 printf '%s\n' "Supported profile: $profile"
 conty=${IOQL_CONTY_SCRIPT-}
 preferred="${XDG_DATA_HOME:-$HOME/.local/share}/ioql-headless/runtime"
-legacy="$HOME/misc/ioql-host/runtime"
 stage=''
 trap 'if [ -n "$stage" ]; then rm -rf -- "$stage"; fi' EXIT
 trap 'exit 1' HUP INT TERM
+resolved_objects=''
 for round in 1 2 3 4 5 6 7; do
     missing=''
     for lib in steamclient.so steamservice.so libvideo.so; do
-        [ -f "$root/steamrt64/$lib" ] || { echo "$lib missing" >&2; exit 1; }
+        [ -f "$root/steamrt64/$lib" ] || { echo "$lib missing. Repair Steam, then run ioql --prepare." >&2; exit 1; }
         result=$(ldd "$root/steamrt64/$lib" 2>&1) || { printf '%s\n' "$result" >&2; exit 1; }
-        # Version errors cannot be fixed by copying random libraries.
-        if printf '%s\n' "$result" | grep -E 'version .* not found'; then echo "$lib ABI mismatch; dependencies incomplete." >&2; exit 1; fi
-        names=$(printf '%s\n' "$result" | awk '$2 == "=>" && $3 == "not" && $4 == "found" {print $1}')
-        missing="$missing $names"
+        # One parser for both version failures and missing SONAMEs. A version
+        # failure is never treated as a missing library/import candidate.
+        if ! names=$(printf '%s\n' "$result" | awk '
+            /version .* not found/ {print; bad=1; next}
+            $2 == "=>" && $3 == "not" && $4 == "found" {print $1}
+            END {if(bad) exit 1}'); then
+            printf '%s\n' "$names" >&2
+            echo "$lib ABI mismatch; dependencies incomplete." >&2; exit 1
+        fi
+        if [ "$mode" = --check ]; then
+            # ldd is a prospective loader trace, not an observed live process.
+            # Preserve spaces within the path; strip only the address suffix.
+            paths=$(printf '%s\n' "$result" | awk '
+                /[[:space:]]\(0x[[:xdigit:]]+\)[[:space:]]*$/ {
+                    sub(/^[^=]*=>[[:space:]]*/, ""); sub(/^[[:space:]]*/, "");
+                    sub(/[[:space:]]+\(0x[[:xdigit:]]+\)[[:space:]]*$/, "");
+                    if (substr($0,1,1)=="/") print
+                }')
+            resolved_objects="$resolved_objects
+$paths"
+        fi
+        if [ -n "$names" ]; then
+            missing="${missing}${missing:+
+}$names"
+        fi
     done
-    missing=$(printf '%s\n' "$missing" | tr '[:space:]' '\n' | awk 'NF' | sort -u)
+    if [ -n "$missing" ]; then missing=$(printf '%s\n' "$missing" | sort -u); fi
+    if [ "$mode" = --check ]; then
+        printf '%s\n' 'Resolved Steam/runtime dependencies (ldd trace, not live mappings):'
+        printf '%s\n' "$resolved_objects" "$client_file" "$service_file" "$root/steamrt64/libvideo.so" | sort -u | while IFS= read -r path; do
+            [ -n "$path" ] || continue
+            canonical=$(readlink -f -- "$path") || continue
+            case "$canonical" in "$root"/*) ;; *)
+                [ -n "$runtime" ] || continue
+                case "$canonical" in "$runtime"/*) ;; *) continue;; esac;;
+            esac
+            if [ "$canonical" = "$(readlink -f -- "$client_file")" ] || [ "$canonical" = "$(readlink -f -- "$service_file")" ]; then
+                printf 'pinned target: %s\n' "$canonical"
+            else
+                printf 'unpinned: %s\n' "$canonical"
+            fi
+        done
+    fi
     [ -n "$missing" ] || break
     printf 'Missing native libraries:\n%s\n' "$missing" >&2
-    if [ "$mode" = --check ] || [ -z "$conty" ]; then
+    if [ "$mode" != --prepare ] || [ -z "$conty" ]; then
         echo 'Native dependencies incomplete. Install compatible system libraries or set a trusted Conty script in ioql --settings, then run ioql --prepare.' >&2
         exit 1
     fi
@@ -145,7 +210,7 @@ for round in 1 2 3 4 5 6 7; do
     [ -f "$conty" ] && [ -x "$conty" ] || { echo 'Configured Conty script missing or not executable.' >&2; exit 1; }
     # Do not overwrite files or write to externally configured runtime locations.
     [ -n "$runtime" ] || runtime="$preferred"
-    case "$runtime" in "$preferred"|"$legacy") ;; *) echo 'Custom runtime requires manual dependency maintenance.' >&2; exit 1;; esac
+    case "$runtime" in "$preferred") ;; *) echo 'Custom runtime requires manual dependency maintenance.' >&2; exit 1;; esac
     umask 077
     mkdir -p -- "$runtime"
     [ ! -L "$runtime" ] && [ -d "$runtime" ] && [ -O "$runtime" ] || { echo 'Unsafe private runtime directory.' >&2; exit 1; }
@@ -193,14 +258,13 @@ for round in 1 2 3 4 5 6 7; do
 done
 # An update during dependency preparation invalidates the selected profile.
 # This reduces the existing check/use race, but do not update Steam concurrently.
-client_now=$(sha256sum -- "$client_file")
-service_now=$(sha256sum -- "$service_file")
-[ "${client_now%% *}" = "$client" ] && [ "${service_now%% *}" = "$service" ] || { echo 'Steam libraries changed during preflight; restart IOQL.' >&2; exit 3; }
+pair_now=$(hash_pair) || { echo 'Cannot rehash Steam libraries; restart IOQL.' >&2; exit 3; }
+[ "$pair_now" = "$pair" ] || { echo 'Steam libraries changed during preflight; restart IOQL.' >&2; exit 3; }
 # Capture the local proof while the exact tested binaries are still installed.
 # --check is strictly read-only. A failed proof capture never enables an
 # unknown build or prevents use of an exact supported hash pair.
 if [ "$match_kind" = exact ]; then
-    if [ "$mode" != --check ]; then
+    if [ "$mode" = --prepare ]; then
         if [ ! -d "$proof_root/$profile/client" ] || [ ! -d "$proof_root/$profile/service" ]; then
             if seed_component "$client_file" "$client" "$proof_root/$profile/client" &&
                seed_component "$service_file" "$service" "$proof_root/$profile/service"; then
@@ -209,7 +273,7 @@ if [ "$match_kind" = exact ]; then
                 echo 'Could not save compatibility proof.' >&2
             fi
         fi
-    elif [ ! -d "$proof_root/$profile/client" ] || [ ! -d "$proof_root/$profile/service" ]; then
+    elif [ "$mode" = --check ] && { [ ! -d "$proof_root/$profile/client" ] || [ ! -d "$proof_root/$profile/service" ]; }; then
         echo 'Run ioql --prepare to save the compatibility proof.'
     fi
 fi
@@ -222,8 +286,16 @@ if [ "$mode" = --service-check ]; then
     done
     exit "$status"
 fi
+case "$mode" in
+    --managed|--hold|--once)
+        # Conservative automatic defaults. Respect ordinary process-wide glibc
+        # environment settings if the user already has them; IOQL does not
+        # offer allocator profiles. The game is launched by a separate parent.
+        export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+        export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}";;
+esac
 if [ "$mode" = --once ] || [ "$mode" = --service-resident ] || [ "$mode" = --service-start ]; then
-    exec timeout --signal=TERM --kill-after=10s 110s "$here/ioql-native-host" "$mode"
+    exec timeout --foreground --signal=TERM --kill-after=10s 110s "$here/ioql-native-host" "$mode"
 fi
 if [ "$mode" = --managed ]; then
     exec "$here/ioql-native-host" "$mode" "$ready_fd"

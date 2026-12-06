@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 // IOQL launcher.
 #include <algorithm>
+#include "settings_helpers.hpp"
+#include "session_signals.hpp"
+#include "../host/src/account.hpp"
+#ifndef IOQL_VERSION
+#error IOQL_VERSION must be set from VERSION
+#endif
 #include <cerrno>
 #include <chrono>
 #include <cctype>
@@ -30,6 +36,8 @@
 #include <vector>
 namespace fs = std::filesystem;
 using std::string;
+using ioql::cpu_mask;
+using ioql::parse_nice;
 using namespace std::chrono;
 static volatile sig_atomic_t interrupted = 0;
 static mode_t original_umask = 022;
@@ -50,8 +58,18 @@ static string safe_text(string v) {
     return v;
 }
 static string read_file(const fs::path& p, size_t cap = body_limit) {
-    std::ifstream f(p, std::ios::binary); if (!f) return {};
-    string s; char b[8192]; while (f.read(b, sizeof b) || f.gcount()) { if (s.size() + static_cast<size_t>(f.gcount()) > cap) throw std::runtime_error("File too large: " + p.string()); s.append(b, static_cast<size_t>(f.gcount())); }
+    int fd=open(p.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK);
+    if(fd<0){if(errno==ENOENT)return {};throw std::runtime_error("Cannot read configuration");}
+    struct Guard{int fd;~Guard(){close(fd);}} guard{fd};
+    struct stat st{};
+    if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=getuid())throw std::runtime_error("Unsafe configuration file");
+    string s;char b[8192];
+    for(;;){auto n=read(fd,b,sizeof b);if(n<0&&errno==EINTR)continue;
+        if(n<0)throw std::runtime_error("Cannot read configuration");
+        if(!n)break;
+        if(static_cast<size_t>(n)>cap-s.size())throw std::runtime_error("Configuration file too large");
+        s.append(b,static_cast<size_t>(n));
+    }
     return s;
 }
 static void atomic_write(const fs::path& p, const string& s) {
@@ -63,42 +81,6 @@ static void atomic_write(const fs::path& p, const string& s) {
     if (fsync(fd) != 0) ok = false;
     if (close(fd) != 0) ok = false;
     if (!ok || rename(n.data(), p.c_str()) != 0) { unlink(n.data()); throw std::runtime_error("Cannot save " + p.string()); }
-}
-// Empty affinity leaves the inherited CPU mask untouched. Explicit masks use
-// Linux CPU-list syntax, with bounds checked before touching scheduling state.
-static cpu_set_t cpu_mask(const string& s) {
-    cpu_set_t mask; CPU_ZERO(&mask);
-    if (s.empty()) return mask;
-    if (s.size()>128) throw std::runtime_error("CPU list too long");
-    size_t i=0;
-    auto number=[&]() {
-        if(i==s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
-            throw std::runtime_error("Invalid CPU list (e.g. 3 or 1-3)");
-        unsigned n=0;
-        while(i<s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
-            n=n*10+static_cast<unsigned>(s[i++]-'0');
-            if(n>=CPU_SETSIZE) throw std::runtime_error("CPU index out of range");
-        }
-        return n;
-    };
-    while(i<s.size()) {
-        unsigned a=number(),b=a;
-        if(i<s.size() && s[i]=='-') {++i;b=number();}
-        if(b<a) throw std::runtime_error("Reversed CPU range");
-        for(unsigned c=a;c<=b;++c) CPU_SET(c,&mask);
-        if(i==s.size()) break;
-        if(s[i++]!=',' || i==s.size()) throw std::runtime_error("Invalid CPU list");
-    }
-    return mask;
-}
-static int parse_nice(const string& s) {
-    if(s.empty() || s.size()>3) throw std::runtime_error("Niceness must be -20 to 19");
-    size_t off=0;
-    int n=0;
-    try {n=std::stoi(s,&off);} catch(...) {throw std::runtime_error("Niceness must be -20 to 19");}
-    if(off!=s.size() || n< -20 || n>19 || s.find_first_of(" \t\r\n")!=string::npos)
-        throw std::runtime_error("Niceness must be -20 to 19");
-    return n;
 }
 static string expand_home(string p){
     if(p=="~")return home;
@@ -123,7 +105,7 @@ struct Config {
         if(!conty.empty())validate_path(conty,"Conty script");
         (void)cpu_mask(game_cpu); (void)cpu_mask(backend_cpu);
         if(!account.empty()&&(account.size()>64||!std::all_of(account.begin(),account.end(),[](unsigned char c){return (c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='_'||c=='-'||c=='.'||c=='@';}))) throw std::runtime_error("Invalid Steam account name");
-        if(!account_id.empty()&&(account_id.size()!=17||!std::all_of(account_id.begin(),account_id.end(),[](unsigned char c){return c>='0'&&c<='9';})))throw std::runtime_error("SteamID64 must be 17 digits or blank");
+        if(!account_id.empty()&&!ioql::parse_id(account_id))throw std::runtime_error("SteamID64 must be a 17-digit individual ID or blank");
         if(backend_nice< -20 || backend_nice>19 || game_nice< -20 || game_nice>19) throw std::runtime_error("Niceness must be -20 to 19");
         if (renderer!="vulkan" && renderer!="opengl") throw std::runtime_error("Invalid renderer");
     }
@@ -131,9 +113,14 @@ struct Config {
         return fs::path(game)/(renderer=="vulkan"?"ioquakelive-vulkan.x86_64":"ioquakelive.x86_64");
     }
     void load() {
-        auto raw=read_file(state/"config",65536); if(raw.empty())return;
-        std::istringstream in(raw); string k,v;
-        while(in>>k>>std::quoted(v)) {
+        auto raw=read_file(state/"config",65536);
+        std::istringstream in(raw); string line,k,v;
+        while(std::getline(in,line)) {
+            std::istringstream row(line);
+            if(!(row>>k))continue;
+            if(!(row>>std::quoted(v)))throw std::runtime_error("Malformed configuration");
+            row>>std::ws;
+            if(!row.eof())throw std::runtime_error("Malformed configuration");
             if(k=="game")game=expand_home(v);
             else if(k=="steam_root")steam=expand_home(v);
             else if(k=="conty_script")conty=expand_home(v);
@@ -162,8 +149,7 @@ static string runtime_dir(){
     auto configured=env("IOQL_RUNTIME_DIR");
     if(!configured.empty()){validate_path(configured,"Runtime directory");if(!fs::is_directory(configured))throw std::runtime_error("Configured private runtime not found");return configured;}
     auto preferred=fs::path(env("XDG_DATA_HOME",home+"/.local/share"))/"ioql-headless/runtime";
-    auto legacy=fs::path(home)/"misc/ioql-host/runtime";
-    for(const auto& path:{preferred,legacy})if(fs::is_directory(path)){validate_path(path.string(),"Runtime directory");return path.string();}
+    if(fs::is_directory(preferred)){validate_path(preferred.string(),"Runtime directory");return preferred.string();}
     return "";
 }
 static string steam_root(const Config& c){auto path=env("IOQL_STEAM_ROOT",c.steam);validate_path(path,"Steam root");return path;}
@@ -254,15 +240,15 @@ static std::optional<string> edit_line(const string& label,string value,size_t l
         else if(k>=32&&k<=126&&value.size()<limit)value+=static_cast<char>(k);
     }return std::nullopt;
 }
-static bool settings(Config& c, bool first){
-    Terminal t; Config edit=c;int sel=first?0:1;string msg="";
+static bool settings(Config& c, bool first,const string& load_error={}){
+    Terminal t; Config edit=c;int sel=first?0:1;string msg=load_error;
     while(!interrupted){auto[w,h]=dimensions();blank();line(1,w,"  IOQL  /  Settings",BG,FG);
-        if(w<50||h<15){line(2,w,"  Resize to 50x15. Esc returns.",BG,FG);std::cout<<std::flush;int k=key();if(k==27||k==3||k<0)return false;continue;}
+        if(w<50||h<18){line(2,w,"  Resize to 50x18. Esc returns.",BG,FG);std::cout<<std::flush;int k=key();if(k==27||k==3||k<0)return false;continue;}
         auto cpus=[](const string& a){return a.empty()?string("Unrestricted (inherit)"):a;};
-        std::vector<string> rows={"Steam account name     "+(edit.account.empty()?"Not set":edit.account),"Game CPU affinity      "+cpus(edit.game_cpu),"Game niceness          "+std::to_string(edit.game_nice),"Backend CPU affinity   "+cpus(edit.backend_cpu),"Backend niceness       "+std::to_string(edit.backend_nice),"Steam root             "+display_path(edit.steam),"ioQuakeLive directory  "+display_path(edit.game),"Conty script (optional) "+(edit.conty.empty()?"None":display_path(edit.conty))};
+        std::vector<string> rows={"Steam account name     "+(edit.account.empty()?"Not set":edit.account),"Game CPU affinity      "+cpus(edit.game_cpu),"Game niceness          "+std::to_string(edit.game_nice),"Backend CPU affinity   "+cpus(edit.backend_cpu),"Backend niceness       "+std::to_string(edit.backend_nice),"Steam root             "+display_path(edit.steam),"ioQuakeLive directory  "+display_path(edit.game),"Conty script (optional) "+(edit.conty.empty()?"None":display_path(edit.conty)),"SteamID64 (blank = auto) "+edit.account_id,"Renderer (vulkan|opengl) "+edit.renderer};
         for(int i=0;i<static_cast<int>(rows.size());++i)line(i+3,w,(i==sel?"> ":"  ")+rows[i],BG,FG);
         line(h-4,w,"  Blank CPU list = inherit. Nice is absolute (-20 to 19).",BG,FG);
-        line(h-3,w,"  Conty: optional, used to import missing libraries.",BG,FG);
+        line(h-3,w,"  Conty: only used by ioql --prepare.",BG,FG);
         line(h-2,w,"  "+msg,BG,FG);line(h-1,w,first?"  S save and launch   Esc cancel":"  S save   Esc discard",BG,FG);
         line(h,w,"  Up/Down select   Enter edit",BG,FG);std::cout<<std::flush;
         int k=key();if(k==27||k==3||k<0)return false;
@@ -273,6 +259,8 @@ static bool settings(Config& c, bool first){
             else if(sel==1||sel==3){auto& x=sel==1?edit.game_cpu:edit.backend_cpu;if(auto v=edit_line("CPU list (blank = inherit)",x,128)){(void)cpu_mask(*v);x=*v;}}
             else if(sel==2||sel==4){auto& x=sel==2?edit.game_nice:edit.backend_nice;if(auto v=edit_line("Nice",std::to_string(x),3))x=parse_nice(*v);}
             else if(sel==7){if(auto v=edit_line("Conty script (blank = disabled)",display_path(edit.conty))){auto path=expand_home(*v);if(!path.empty()){validate_path(path,"Conty script");if(!fs::is_regular_file(path)||access(path.c_str(),X_OK)!=0)throw std::runtime_error("Select an executable Conty script");}edit.conty=path;}}
+            else if(sel==8){if(auto v=edit_line("SteamID64 (blank = auto)",edit.account_id,64)){if(!v->empty()&&!ioql::parse_id(*v))throw std::runtime_error("SteamID64 must be a 17-digit individual ID or blank");edit.account_id=*v;}}
+            else if(sel==9){if(auto v=edit_line("Renderer (vulkan|opengl)",edit.renderer,32)){if(*v!="vulkan"&&*v!="opengl")throw std::runtime_error("Choose vulkan or opengl");edit.renderer=*v;}}
             else {auto& x=sel==5?edit.steam:edit.game;if(auto v=edit_line(sel==5?"Steam root":"ioQuakeLive directory",display_path(x))){auto path=expand_home(*v);validate_path(path,"Directory");x=path;}}
             msg.clear();
         }catch(const std::exception&e){msg=e.what();}}
@@ -281,25 +269,81 @@ static bool settings(Config& c, bool first){
 // Supervise the game and native host.
 struct Child {
     pid_t pid=-1;
-    Child()=default; Child(const Child&)=delete;Child& operator=(const Child&)=delete;
-    bool reap(int& status,int options){
-        if(pid<=0)return true;
-        pid_t r=waitpid(pid,&status,options);
-        if(r==pid){pid=-1;return true;}
-        if(r<0&&errno!=EINTR){int e=errno;pid=-1;throw std::runtime_error("waitpid: "+string(std::strerror(e)));}
-        return false;
+    bool group=false;
+    const ioql::SessionSignals& signals;
+    explicit Child(const ioql::SessionSignals& s):signals(s){}
+    Child(const Child&)=delete;Child& operator=(const Child&)=delete;
+    // Both sides establish the group, closing the fork/exec signalling race.
+    void establish_group(){
+        if(pid<=1||pid==getpgrp())throw std::runtime_error("Invalid child process group");
+        if(setpgid(pid,pid)==0||getpgid(pid)==pid){group=true;return;}
+        throw std::runtime_error("Cannot establish child process group");
+    }
+    void signal_child(int sig) const {
+        if(pid<=1)return;
+        if(group){if(pid!=getpgrp())(void)kill(-pid,sig);}
+        else (void)kill(pid,sig); // Only a direct, not-yet-reaped child.
+    }
+    bool exited(int options){
+        siginfo_t info{};
+        if(waitid(P_PID,static_cast<id_t>(pid),&info,WEXITED|WNOWAIT|options)==0)return info.si_pid==pid;
+        if(errno==EINTR)return false;
+        throw std::runtime_error("waitid: "+string(std::strerror(errno)));
+    }
+    bool live_group_members() const {
+        if(!group)return false;
+        // Keep the leader waitable until group cleanup is done, preventing its
+        // PID/PGID from being recycled. Zombies do not need another signal.
+        std::error_code ec;
+        for(fs::directory_iterator it("/proc",fs::directory_options::skip_permission_denied,ec),end;it!=end&&!ec;it.increment(ec)){
+            auto name=it->path().filename().string();
+            if(name.empty()||!std::all_of(name.begin(),name.end(),[](char c){return c>='0'&&c<='9';}))continue;
+            std::ifstream f(it->path()/"stat");string line;
+            if(!std::getline(f,line))continue;
+            auto at=line.rfind(')');if(at==string::npos)continue;
+            std::istringstream in(line.substr(at+1));char state='?';pid_t parent=0,pgid=0;
+            if(in>>state>>parent>>pgid&&pgid==pid&&state!='Z'&&state!='X')return true;
+        }
+        return bool(ec); // On an incomplete scan, escalate conservatively.
     }
     int stop() noexcept {
         if(pid<=0)return 0;
         int status=0;
         try{
-            if(reap(status,WNOHANG))return status;
-            kill(pid,SIGTERM);
-            for(int i=0;i<200;++i){if(reap(status,WNOHANG))return status;std::this_thread::sleep_for(milliseconds(50));}
-            kill(pid,SIGKILL);
-            while(!reap(status,0)){}
-        }catch(...){return -1;}
+            // Observe exit without reaping. Even a normally exiting leader may
+            // have left descendants. Never signal a recycled group or our own.
+            bool done=exited(WNOHANG);
+            if(!done||live_group_members()){
+                signal_child(SIGTERM);
+                const auto until=steady_clock::now()+seconds(10);
+                while(steady_clock::now()<until){
+                    done=exited(WNOHANG);
+                    if(done&&!live_group_members())break;
+                    const auto ns=duration_cast<nanoseconds>(until-steady_clock::now()).count();
+                    if(ns<=0)break;
+                    if(!done){
+                        const timespec timeout{static_cast<time_t>(ns/1000000000),static_cast<long>(ns%1000000000)};
+                        if(signals.wait_child(timeout)<0&&errno!=EAGAIN&&errno!=EINTR)
+                            std::this_thread::sleep_for(std::min(nanoseconds(ns),duration_cast<nanoseconds>(milliseconds(50))));
+                    }else{
+                        // Reparented descendants do not send SIGCHLD here.
+                        // Retain the bounded group scan only in this case.
+                        std::this_thread::sleep_for(std::min(nanoseconds(ns),duration_cast<nanoseconds>(milliseconds(50))));
+                    }
+                }
+                done=exited(WNOHANG);
+                if(!done||live_group_members())signal_child(SIGKILL);
+            }
+            pid_t r;do{r=waitpid(pid,&status,0);}while(r<0&&errno==EINTR);
+            if(r!=pid)status=-1;
+        }catch(...){status=-1;}
+        pid=-1;group=false;
         return status;
+    }
+    bool reap(int& status,int options){
+        if(pid<=0)return true;
+        if(!exited(options))return false;
+        status=stop();return true;
     }
     ~Child(){stop();}
 };
@@ -334,13 +378,15 @@ static void managed_game(const Config& c){
     if(access(c.executable().c_str(),X_OK)!=0)throw std::runtime_error("Game executable not found: "+display_path(c.executable().string()));
     const auto runner=host_runner();if(access(runner.c_str(),X_OK)!=0)throw std::runtime_error("Native host runner not found: "+display_path(runner.string()));
     private_dir(cache);
+    ioql::SessionSignals signals;
+    if(interrupted||signals.cancelled())throw std::runtime_error("Cancelled");
     int inputs[2],ready[2];
     if(pipe2(inputs,O_CLOEXEC)!=0)throw std::runtime_error("Cannot create account selection pipe");
     if(pipe2(ready,O_CLOEXEC)!=0){close(inputs[0]);close(inputs[1]);throw std::runtime_error("Cannot create readiness pipe");}
-    Child host;host.pid=fork();
+    Child host(signals);host.pid=fork();
     if(host.pid==0){
         try{
-            close(inputs[1]);close(ready[0]);child_setup();redirect_output(cache/"host.log");
+            close(inputs[1]);close(ready[0]);child_setup();signals.restore_child();redirect_output(cache/"host.log");
             if(dup2(inputs[0],0)<0)throw std::runtime_error("Account selection pipe failed");
             close(inputs[0]);if(fcntl(ready[1],F_SETFD,0)!=0)throw std::runtime_error("Readiness descriptor failed");
             apply_backend_schedule(c);configure_runtime(c);
@@ -350,37 +396,46 @@ static void managed_game(const Config& c){
     }
     close(inputs[0]);close(ready[1]);
     if(host.pid<0){close(inputs[1]);close(ready[0]);throw std::runtime_error("Cannot fork native host");}
+    try{host.establish_group();}catch(...){close(inputs[1]);close(ready[0]);throw;}
     const string selection=c.account_id+"\n"+c.account+"\n";
     ssize_t n;do{n=write(inputs[1],selection.data(),selection.size());}while(n<0&&errno==EINTR);
     close(inputs[1]);
     if(n!=static_cast<ssize_t>(selection.size())){close(ready[0]);throw std::runtime_error("Cannot send account selection");}
     // One blocking readiness wait, bounded by a monotonic deadline.
-    const auto until=steady_clock::now()+seconds(c.conty.empty()?105:480);bool authenticated=false;
-    while(!interrupted&&steady_clock::now()<until){
+    const auto until=steady_clock::now()+seconds(105);bool authenticated=false;
+    while(!interrupted&&!signals.cancelled()&&steady_clock::now()<until){
+        // The runner can fail while an inherited write end remains open in
+        // its descendant. SIGCHLD alone is enough to reject readiness; do
+        // not wait the entire deadline for that descriptor to close.
+        if(host.exited(WNOHANG))break;
         pollfd fd{ready[0],POLLIN,0};
-        auto ms=duration_cast<milliseconds>(until-steady_clock::now()).count();
-        int r=poll(&fd,1,static_cast<int>(std::max<long long>(1,ms)));
+        const auto ns=std::max<long long>(1,duration_cast<nanoseconds>(until-steady_clock::now()).count());
+        const timespec timeout{static_cast<time_t>(ns/1000000000),static_cast<long>(ns%1000000000)};
+        int r=signals.ready(fd,timeout);
         if(r<0&&errno==EINTR)continue;
         if(r<=0)break;
         if(fd.revents&(POLLIN|POLLHUP|POLLERR)){char b=0;ssize_t count=read(ready[0],&b,1);authenticated=count==1&&b=='R';break;}
     }
     close(ready[0]);
-    if(!authenticated){host.stop();throw std::runtime_error("Backend not ready; see "+display_path((cache/"host.log").string()));}
+    if(!authenticated||interrupted||signals.cancelled()){host.stop();throw std::runtime_error("Backend not ready; see "+display_path((cache/"host.log").string()));}
     int status=0;if(host.reap(status,WNOHANG))throw std::runtime_error("Backend exited before launch; see host.log");
-    Child game;game.pid=fork();
-    if(game.pid==0){try{child_setup();redirect_output(cache/"game.log");int fd=open("/dev/null",O_RDONLY);if(fd<0||dup2(fd,0)<0)throw std::runtime_error("Cannot redirect game stdin");close(fd);launch_game(c);}catch(const std::exception&e){std::cerr<<e.what()<<'\n';_exit(127);}}
+    Child game(signals);game.pid=fork();
+    if(game.pid==0){try{child_setup();signals.restore_child();redirect_output(cache/"game.log");int fd=open("/dev/null",O_RDONLY);if(fd<0||dup2(fd,0)<0)throw std::runtime_error("Cannot redirect game stdin");close(fd);launch_game(c);}catch(const std::exception&e){std::cerr<<e.what()<<'\n';_exit(127);}}
     if(game.pid<0)throw std::runtime_error("Cannot fork game");
+    game.establish_group();
     // Wait on both children: no periodic timer is needed to notice a lost host.
     // If authentication drops, do not forcibly kill the game; the user can
     // leave normally, and the original game handles the connection state.
     bool lost_host=false;int host_status=0;
-    while(!interrupted&&game.pid>0){
-        int child_status=0;pid_t finished=waitpid(-1,&child_status,0);
-        if(finished<0){if(errno==EINTR)continue;throw std::runtime_error("Session wait failed: "+string(std::strerror(errno)));}
-        if(finished==game.pid){game.pid=-1;status=child_status;}
-        else if(finished==host.pid){host.pid=-1;host_status=child_status;lost_host=true;std::cerr<<"IOQL: backend exited while the game was running. Exit the game normally; see host.log.\n"<<std::flush;}
+    while(!interrupted&&!signals.cancelled()&&game.pid>0){
+        siginfo_t info{};
+        if(waitid(P_ALL,0,&info,WEXITED|WNOWAIT|WNOHANG)<0){if(errno==EINTR)continue;throw std::runtime_error("Session wait failed: "+string(std::strerror(errno)));}
+        if(info.si_pid==0){signals.wait_event();continue;}
+        if(info.si_pid==game.pid){status=game.stop();}
+        else if(info.si_pid==host.pid){host_status=host.stop();lost_host=true;std::cerr<<"IOQL: backend exited while the game was running. Exit the game normally; see host.log.\n"<<std::flush;}
+        else {int ignored=0;while(waitpid(info.si_pid,&ignored,0)<0&&errno==EINTR){}}
     }
-    if(interrupted)status=game.stop();
+    if(interrupted||signals.cancelled())status=game.stop();
     if(host.pid>0)host_status=host.stop();
     if(lost_host)throw std::runtime_error("Backend exited during play; see host.log in IOQL cache.");
     if(!exited_ok(status))throw std::runtime_error("Game exited with an error; see game.log in IOQL cache.");
@@ -391,7 +446,7 @@ static void managed_game(const Config& c){
 class SessionLock {
     int fd=-1;
 public:
-    SessionLock(){private_dir(cache);fd=open((cache/"session.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);if(fd<0)throw std::runtime_error("Cannot open session lock");if(flock(fd,LOCK_EX|LOCK_NB)!=0){close(fd);fd=-1;throw std::runtime_error("IOQL is already running");}}
+    SessionLock(){private_dir(cache);fd=open((cache/"session.lock").c_str(),O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);if(fd<0)throw std::runtime_error("Cannot open session lock");struct stat st{};if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_uid!=getuid()||fchmod(fd,0600)!=0||flock(fd,LOCK_EX|LOCK_NB)!=0){close(fd);fd=-1;throw std::runtime_error("IOQL is already running");}}
     ~SessionLock(){if(fd>=0)close(fd);}
 };
 // Run dependency preparation in the foreground on first setup. No login or game
@@ -401,12 +456,15 @@ static int prepare_runtime(const Config& c){
     if(access(c.executable().c_str(),X_OK)!=0)throw std::runtime_error("Game executable not found: "+display_path(c.executable().string()));
     auto runner=host_runner();
     if(access(runner.c_str(),X_OK)!=0)throw std::runtime_error("Native host runner not found: "+display_path(runner.string()));
-    Child preparation;preparation.pid=fork();
-    if(preparation.pid==0){try{configure_runtime(c);execl(runner.c_str(),runner.c_str(),"--prepare",(char*)nullptr);throw std::runtime_error("Cannot prepare runtime");}catch(const std::exception&e){std::cerr<<e.what()<<'\n';_exit(127);}}
+    ioql::SessionSignals signals;
+    if(interrupted||signals.cancelled())return 1;
+    Child preparation(signals);preparation.pid=fork();
+    if(preparation.pid==0){try{child_setup();signals.restore_child();configure_runtime(c);execl(runner.c_str(),runner.c_str(),"--prepare",(char*)nullptr);throw std::runtime_error("Cannot prepare runtime");}catch(const std::exception&e){std::cerr<<e.what()<<'\n';_exit(127);}}
     if(preparation.pid<0)throw std::runtime_error("Cannot fork runtime preparation");
-    int status=0;while(!interrupted&&!preparation.reap(status,0)){}
-    if(interrupted){preparation.stop();return 1;}
-    return WIFEXITED(status)?WEXITSTATUS(status):1;
+    preparation.establish_group();
+    int status=0;while(!interrupted&&!signals.cancelled()&&!preparation.reap(status,WNOHANG))signals.wait_event();
+    if(interrupted||signals.cancelled()){preparation.stop();return 1;}
+    return status>=0&&WIFEXITED(status)?WEXITSTATUS(status):1;
 }
 static void open_settings_terminal(const string& cmd){
     auto exe=fs::canonical("/proc/self/exe").string();
@@ -420,15 +478,21 @@ static void open_settings_terminal(const string& cmd){
     throw std::runtime_error("Open a terminal and run ioql "+cmd);
 }
 int main(int argc,char** argv){try{
-    if(home.empty())throw std::runtime_error("HOME is unset");
+    if(!fs::path(home).is_absolute()||home=="/")throw std::runtime_error("HOME must be an absolute non-root path");
+    validate_path(state.string(),"Config directory");validate_path(cache.string(),"Cache directory");
+    validate_path(env("XDG_DATA_HOME",home+"/.local/share"),"Data directory");
     // dmenu or another GUI launcher may leave standard descriptors closed.
     for(int i=0;i<3;++i){if(fcntl(i,F_GETFD)<0&&errno==EBADF){int fd=open("/dev/null",O_RDWR);if(fd<0)throw std::runtime_error("Cannot open /dev/null");if(fd!=i){if(dup2(fd,i)<0){close(fd);throw std::runtime_error("Cannot establish standard descriptors");}close(fd);}}}
-    original_umask=umask(0077);signal(SIGPIPE,SIG_IGN);struct sigaction sa{};sa.sa_handler=on_signal;sigemptyset(&sa.sa_mask);sigaction(SIGTERM,&sa,nullptr);sigaction(SIGINT,&sa,nullptr);sigaction(SIGHUP,&sa,nullptr);sa.sa_handler=on_resize;sigaction(SIGWINCH,&sa,nullptr);
+    original_umask=umask(0077);signal(SIGCHLD,SIG_DFL);signal(SIGPIPE,SIG_IGN);struct sigaction sa{};sa.sa_handler=on_signal;sigemptyset(&sa.sa_mask);sigaction(SIGTERM,&sa,nullptr);sigaction(SIGINT,&sa,nullptr);sigaction(SIGHUP,&sa,nullptr);sa.sa_handler=on_resize;sigaction(SIGWINCH,&sa,nullptr);
     string cmd=argc>1?argv[1]:"";if(argc>2)throw std::runtime_error("Too many arguments");
-    if(cmd=="--version"||cmd=="-V"){std::cout<<"IOQL 0.1\n";return 0;}
-    if(cmd=="--help"||cmd=="-h"){std::cout<<"IOQL 0.1\nUsage: ioql [--settings|--check|--prepare|--compat-report|--version]\nFirst launch configures the saved account and scheduling. Later launches need no terminal.\n";return 0;}
+    if(cmd=="--version"||cmd=="-V"){std::cout<<"IOQL " IOQL_VERSION "\n";return 0;}
+    if(cmd=="--help"||cmd=="-h"){std::cout<<"IOQL " IOQL_VERSION "\nUsage: ioql [--settings|--check|--prepare|--compat-report|--version]\nFirst launch configures the saved account and scheduling. Later launches need no terminal.\n";return 0;}
     if(!cmd.empty()&&cmd!="--settings"&&cmd!="--launch"&&cmd!="--check"&&cmd!="--prepare"&&cmd!="--compat-report")throw std::runtime_error("Unknown option; see --help");
-    Config c;c.load();
+    Config c;string load_error;
+    try{c.load();}catch(const std::exception& e){
+        if(cmd!="--settings")throw;
+        c=Config{};load_error="Config invalid; defaults loaded: "+string(e.what());
+    }
     if(cmd=="--prepare")return prepare_runtime(c);
     if(cmd=="--compat-report"){
         c.validate();configure_runtime(c);
@@ -445,7 +509,7 @@ int main(int argc,char** argv){try{
     const bool setup=c.account.empty();
     if(setup||cmd=="--settings"){
         if(!isatty(0)||!isatty(1))open_settings_terminal(cmd=="--settings"?"--settings":"--launch");
-        if(!settings(c,cmd!="--settings"))return 0;
+        if(!settings(c,cmd!="--settings",load_error))return 0;
         if(cmd=="--settings")return 0;
         std::cout<<"Preparing runtime...\n"<<std::flush;
         if(int result=prepare_runtime(c);result!=0){

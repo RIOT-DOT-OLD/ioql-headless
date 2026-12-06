@@ -19,7 +19,7 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 with tempfile.TemporaryDirectory(prefix='ioql-compat-') as tmp:
-    p=Path(tmp); steam=p/'Steam root'; lib=steam/'steamrt64'; lib.mkdir(parents=True)
+    p=Path(tmp); steam=p/'Steam root with \\ backslash'; lib=steam/'steamrt64'; lib.mkdir(parents=True)
     tools=p/'tools'; tools.mkdir(); runner_dir=p/'runner'; runner_dir.mkdir()
     shutil.copy2(ROOT/'host/run.sh',runner_dir/'run.sh')
     client=lib/'steamclient.so'; service=lib/'steamservice.so'; video=lib/'libvideo.so'
@@ -37,6 +37,7 @@ with tempfile.TemporaryDirectory(prefix='ioql-compat-') as tmp:
     (p/'fixture_profiles.hpp').write_text(registry)
     (p/'fixture.cpp').write_text('''#include "fixture_profiles.hpp"
 #include "compat_elf.hpp"
+#include "inventory.hpp"
 int main(int argc,char** argv){
     try{
         if(argc==2&&std::string(argv[1])=="--list-builds"){
@@ -48,10 +49,11 @@ int main(int argc,char** argv){
         }
         if(argc==3&&std::string(argv[1])=="--compat-prefix")return ioql::compat::prefix_command(argv[2]);
         if(argc==4&&std::string(argv[1])=="--compat-inspect")return ioql::compat::report_command(argv[2],std::string(argv[3])=="client");
+        if(argc==6&&std::string(argv[1])=="--inventory")return ioql::inventory::report(argv[2],argv[3],ioql::find_profile(argv[4])!=nullptr,nullptr,std::string(argv[5])=="--compat-report");
         return 99; // Never authorize a live session in this test executable.
     }catch(const std::exception& e){std::cerr<<e.what()<<"\\n";return 3;}
 }''')
-    subprocess.run([*shlex.split(os.environ.get('CXX','c++')),'-std=c++17','-Wall','-Wextra','-Wpedantic','-I'+str(ROOT/'host/src'),str(p/'fixture.cpp'),'-o',str(runner_dir/'ioql-native-host')],check=True)
+    subprocess.run([*shlex.split(os.environ.get('CXX','c++')),'-std=c++17','-Wall','-Wextra','-Wpedantic',*shlex.split(os.environ.get('IOQL_TEST_CXXFLAGS','')),'-I'+str(ROOT/'host/src'),str(p/'fixture.cpp'),'-o',str(runner_dir/'ioql-native-host')],check=True)
     trace=p/'ldd.trace'; ldd=tools/'ldd'
     ldd.write_text('''#!/bin/sh
 printf 'checked\\n' >> "$TEST_TRACE"
@@ -101,9 +103,17 @@ if [ "${TEST_RACE:-0}" = 1 ]; then printf 'changed during preflight' >> "$TEST_S
     print('Malformed or non-ELF update rejected without loading it: PASS')
     reset();client.write_bytes(original_client+b'new trailer');shutil.rmtree(proof);rejected(run());assert not proof.exists()
     print('Unknown hash without previously captured proof rejected: PASS')
-    reset();client.write_bytes(original_client+b'not registered');r=run('--compat-report');ok(r);assert 'Profile: unsupported' in r.stdout and 'Export CreateInterface: present' in r.stdout and not trace.exists() and not proof.exists()
+    reset();client.write_bytes(original_client+b'not registered');r=run('--compat-report');ok(r);assert 'Profile: unsupported' in r.stdout and 'Export CreateInterface: present' in r.stdout and 'Static library candidates' in r.stdout and 'libvideo.so current SHA-256 (unpinned)' in r.stdout and not trace.exists() and not proof.exists()
     print('Static compatibility report on unsupported build: no ldd, no login, no writes: PASS')
     reset();r=run(TEST_RACE='1');assert r.returncode==3 and 'changed during preflight' in r.stderr
     print('Files changed during preflight force a restart: PASS')
     reset();ok(run('--prepare'));tail=proof/'client/tail';tail.write_bytes(b'broken');ok(run())
     print('Corrupt optional proof does not break exact-hash support: PASS')
+
+    # A failed or incomplete grouped checksum must never authorize ldd.
+    checksum=tools/'sha256sum'
+    checksum.write_text('#!/bin/sh\nexit 8\n');checksum.chmod(0o755)
+    reset();r=run();assert r.returncode==3 and 'Cannot hash Steam libraries' in r.stderr and not trace.exists()
+    checksum.write_text('#!/bin/sh\nprintf "%064d  steamclient.so\\n" 0\n')
+    r=run();assert r.returncode==3 and 'malformed Steam library digest' in r.stderr and not trace.exists()
+    print('Failed or incomplete checksum output rejected before dependency inspection: PASS')
