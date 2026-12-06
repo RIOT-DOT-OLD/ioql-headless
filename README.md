@@ -4,8 +4,8 @@ A lightweight native Steam frontend for ioQuakeLive on Linux x86-64. IOQL runs t
 
 - Cached Steam sign-in and automatic session management.
 - Independent, persistent CPU affinity and niceness settings.
-- Native Vulkan game launch. No external server browser or background updater.
-- Optional Conty library import for minimal Linux installations.
+- Native Vulkan game launch.
+- Optional Conty library import for nomultilib Linux installations.
 
 ## Requirements
 
