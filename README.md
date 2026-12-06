@@ -1,4 +1,6 @@
-# IOQL Headless
+# IOQL Headless (Developed by AI)
+
+**I am not responsible if this causes VAC bans**
 
 A lightweight native Steam frontend for ioQuakeLive on Linux x86-64. IOQL runs the locally installed Valve client libraries without starting the Steam desktop client or SteamWebHelper.
 
