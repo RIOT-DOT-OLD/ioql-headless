@@ -4,6 +4,7 @@
 
 **ME:**
 Disclaimer: This project is **developed by ai** and the **documentation is written by ai**. This is because I don't care enough to write it myself, and I'm hoping this will be merged into ioquakelive by the devs there.
+**"What's Conty"**? In short it's a way to launch programs in a minimal arch container that require multilib on nomultilib linux operating systems. See: https://github.com/kron4ek/conty
 
 From here on out, **CLANKER:**
 A lightweight native Steam frontend for ioQuakeLive on Linux x86-64. IOQL runs the locally installed Valve client libraries without starting the Steam desktop client or SteamWebHelper.
