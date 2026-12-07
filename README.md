@@ -5,7 +5,7 @@
 **ME:**
 Disclaimer: This project is **developed by ai** and the **documentation is written by ai**. This is because I don't care enough to write it myself, and I'm hoping this will be merged into ioquakelive by the devs there.
 
-**CLANKER:**
+From here on out, **CLANKER:**
 A lightweight native Steam frontend for ioQuakeLive on Linux x86-64. IOQL runs the locally installed Valve client libraries without starting the Steam desktop client or SteamWebHelper.
 
 - Cached Steam sign-in and automatic session management.
